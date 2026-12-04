@@ -25,8 +25,8 @@
   // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / 投稿をクリック: 削除 / R: リセット（次の回へ）
   const key = new URLSearchParams(location.search).get("key") || "";
   let ctx, master, swell, noiseBuf, socket;
-  // 3分かけて音量をゆっくり上げる（最初は SWELL_FROM 倍 → 最後に 1 倍。0.6 → 1 で約 +4.4dB）
-  const SWELL_FROM = 0.6;
+  // 計測時間（既定3分、DURATIONで変更）をかけて音量をゆっくり上げる（最初は SWELL_FROM 倍 → 最後に 1 倍。0.4 → 1 で約 +8dB）
+  const SWELL_FROM = 0.4;
   const samples = {};
   const pans = new Map();
 
