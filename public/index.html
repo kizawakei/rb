@@ -12,6 +12,9 @@
   .m { margin:4px 0; word-break:break-all; }
   .m .n { color:#777; font-size:12px; margin-right:6px; }
   form { display:flex; padding:8px 8px calc(8px + env(safe-area-inset-bottom)); border-top:1px solid #333; }
+  #gone { display:none; position:fixed; inset:0; background:#000; color:#888; align-items:center; justify-content:center; text-align:center; font-size:15px; line-height:1.8; padding:20px; }
+  body.gone #gone { display:flex; }
+  body.gone #chat { display:none; }
   #input { flex:1; font-size:16px; padding:10px; border:0; background:#111; color:#fff; }
 </style>
 </head>
@@ -24,6 +27,8 @@
   </form>
 </div>
 
+<div id="gone">このスレッドは削除されました</div>
+
 <script src="/socket.io/socket.io.js"></script>
 <script>
   const ua = navigator.userAgent;
@@ -33,6 +38,7 @@
   const socket = io();
   const log = document.getElementById("log");
   const input = document.getElementById("input");
+  let prevLen = 0;
 
   function addMsg(m) {
     const d = document.createElement("div");
@@ -45,13 +51,21 @@
     if (atBottom) log.scrollTop = log.scrollHeight;
   }
 
+  function setGone(g) {
+    document.body.classList.toggle("gone", g);
+    if (g) { input.blur(); input.value = ""; prevLen = 0; log.innerHTML = ""; }
+  }
+
   socket.on("init", (d) => {
+    setGone(d.state === "gone");
     log.innerHTML = "";
     d.messages.forEach(addMsg);
     log.scrollTop = log.scrollHeight;
     socket.emit("hello", { os });
   });
   socket.on("msg", addMsg);
+  socket.on("gone", () => setGone(true));
+  socket.on("reset", () => { log.innerHTML = ""; setGone(false); });
   socket.on("deleted", (id) => { const el = document.getElementById("m-" + id); if (el) el.remove(); });
 
   // キーボードが出たら、見えている範囲にチャット全体を収める
@@ -70,7 +84,6 @@
   }
   input.addEventListener("focus", () => setTimeout(fit, 300));
 
-  let prevLen = 0;
   input.addEventListener("input", (e) => {
     const len = input.value.length;
     const it = e.inputType || "";

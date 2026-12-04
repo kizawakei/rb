@@ -9,18 +9,24 @@
   #log { flex:1; overflow:hidden; display:flex; flex-direction:column; justify-content:flex-end; }
   .m { font-size:26px; line-height:1.45; margin:4px 0; word-break:break-all; }
   .m .n { color:#666; font-size:16px; margin-right:10px; }
+  #gone { display:none; position:fixed; inset:0; background:#000; color:#888; align-items:center; justify-content:center; font-size:32px; }
+  body.gone #gone { display:flex; }
+  body.gone #screen { display:none; }
 </style>
 </head>
 <body>
+<div id="gone">このスレッドは削除されました</div>
 <div id="screen">
   <div id="log"></div>
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
 <script>
-  // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / 投稿をクリック: 削除
+  // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / 投稿をクリック: 削除 / R: リセット（次の回へ）
   const key = new URLSearchParams(location.search).get("key") || "";
-  let ctx, master, noiseBuf, socket;
+  let ctx, master, swell, noiseBuf, socket;
+  // 3分かけて音量をゆっくり上げる（最初は SWELL_FROM 倍 → 最後に 1 倍。0.6 → 1 で約 +4.4dB）
+  const SWELL_FROM = 0.6;
   const samples = {};
   const pans = new Map();
 
@@ -89,13 +95,27 @@
     o.start(now); o.stop(now + v.d);
   }
 
+  // 経過時間 elapsed(ms) から終わり(duration)まで、音量を直線的に上げる
+  function startSwell(elapsed, duration) {
+    const now = ctx.currentTime;
+    const p = Math.min(1, elapsed / duration);
+    swell.gain.cancelScheduledValues(now);
+    swell.gain.setValueAtTime(SWELL_FROM + (1 - SWELL_FROM) * p, now);
+    swell.gain.linearRampToValueAtTime(1, now + Math.max(0, (duration - elapsed) / 1000));
+  }
+  function resetSwell() {
+    swell.gain.cancelScheduledValues(ctx.currentTime);
+    swell.gain.setValueAtTime(SWELL_FROM, ctx.currentTime);
+  }
+
   async function start() {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     await ctx.resume();
     master = ctx.createGain(); master.gain.value = 0.9;
+    swell = ctx.createGain(); swell.gain.value = SWELL_FROM;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -12; comp.ratio.value = 6;
-    master.connect(comp).connect(ctx.destination);
+    master.connect(comp).connect(swell).connect(ctx.destination); // 圧縮の後で上げるので、変化がそのまま聞こえる
     noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
     const d = noiseBuf.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
@@ -105,10 +125,15 @@
     socket.on("init", (d) => {
       if (d.name) { document.getElementById("log").textContent = "key が違います"; socket.disconnect(); return; }
       document.getElementById("log").innerHTML = "";
+      document.body.classList.toggle("gone", d.state === "gone");
       d.messages.forEach(addMsg);
+      if (d.elapsed !== null && d.elapsed !== undefined) startSwell(d.elapsed, d.duration); else resetSwell();
     });
     socket.on("k", (e) => play(e.os, e.t, panOf(e.id)));
     socket.on("msg", addMsg);
+    socket.on("started", (e) => startSwell(e.elapsed, e.duration));
+    socket.on("gone", () => { resetSwell(); document.getElementById("log").innerHTML = ""; document.body.classList.add("gone"); });
+    socket.on("reset", () => { resetSwell(); document.getElementById("log").innerHTML = ""; document.body.classList.remove("gone"); });
     socket.on("deleted", (id) => { const el = document.getElementById("m-" + id); if (el) el.remove(); });
   }
 
@@ -126,6 +151,7 @@
   document.addEventListener("click", () => { if (!ctx) start(); });
   document.addEventListener("keydown", (e) => {
     if (!ctx) return;
+    if ((e.key === "r" || e.key === "R") && confirm("リセットして最初の状態に戻しますか？")) socket.emit("reset");
     if (e.key === "ArrowUp") master.gain.value = Math.min(2, master.gain.value + 0.1);
     if (e.key === "ArrowDown") master.gain.value = Math.max(0, master.gain.value - 0.1);
     if (e.key === "f" || e.key === "F") document.documentElement.requestFullscreen().catch(() => {});
