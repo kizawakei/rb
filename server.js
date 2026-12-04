@@ -6,6 +6,7 @@ const { Server } = require("socket.io");
 
 const PORT = process.env.PORT || 3000;
 const STAGE_KEY = process.env.STAGE_KEY || "stage"; // 会場PC用の合言葉（本番では必ず変える）
+const DURATION = (+process.env.DURATION || 180) * 1000; // 最初の投稿から削除までの時間（既定3分）
 
 const app = express();
 app.use(express.static(__dirname + "/public"));
@@ -18,12 +19,35 @@ const messages = []; // 直近のメッセージ
 const online = new Map(); // id -> {id,name,os}
 const MAX_MESSAGES = 200;
 
+// "open": 書き込める / "gone": 削除済み（会場PCでリセットするまで何もできない）
+let state = "open";
+let timer = null;
+let startedAt = 0; // 最初の投稿の時刻
+
+function wipe() {
+  messages.length = 0;
+  postNo = 0;
+  if (timer) { clearTimeout(timer); timer = null; }
+  startedAt = 0;
+}
+function goGone() {
+  wipe();
+  state = "gone";
+  io.emit("gone");
+}
+function reset() {
+  wipe();
+  state = "open";
+  io.emit("reset");
+}
+
 io.on("connection", (socket) => {
   const isStage = socket.handshake.auth && socket.handshake.auth.key === STAGE_KEY;
 
   if (isStage) {
     socket.join("stage");
-    socket.emit("init", { messages, users: [...online.values()] });
+    socket.emit("init", { messages, state, users: [...online.values()], elapsed: startedAt ? Date.now() - startedAt : null, duration: DURATION });
+    socket.on("reset", reset);
     socket.on("deleteMessage", (id) => {
       const i = messages.findIndex((m) => m.id === id);
       if (i >= 0) messages.splice(i, 1);
@@ -43,7 +67,7 @@ io.on("connection", (socket) => {
     lastMsg: 0,
   };
   user.name = "名無し" + String(user.id).padStart(3, "0");
-  socket.emit("init", { messages, name: user.name, id: user.id });
+  socket.emit("init", { messages, state, name: user.name, id: user.id });
 
   socket.on("hello", (info) => {
     const os = info && info.os;
@@ -54,6 +78,7 @@ io.on("connection", (socket) => {
 
   // 入力イベント: type = "char" | "delete" | "enter"
   socket.on("k", (type) => {
+    if (state !== "open") return;
     if (type !== "char" && type !== "delete" && type !== "enter") return;
     const now = Date.now();
     // 1人あたり毎秒30回までに制限
@@ -63,6 +88,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("msg", (text) => {
+    if (state !== "open") return;
     const now = Date.now();
     if (now - user.lastMsg < 800) return; // 連投制限
     user.lastMsg = now;
@@ -72,6 +98,11 @@ io.on("connection", (socket) => {
     messages.push(m);
     if (messages.length > MAX_MESSAGES) messages.shift();
     io.emit("msg", m);
+    if (!timer) { // 最初の投稿から計測
+      timer = setTimeout(goGone, DURATION);
+      startedAt = now;
+      io.to("stage").emit("started", { elapsed: 0, duration: DURATION });
+    }
   });
 
   socket.on("disconnect", () => {
