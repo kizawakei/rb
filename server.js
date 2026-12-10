@@ -1,16 +1,16 @@
 // レスバトル・キーボード音楽 サーバー
 // 起動: npm start  →  スマホ: http://<host>:3000/   会場PC: http://<host>:3000/stage.html?key=<STAGE_KEY>
 //
-// 流れ: 最初の1打目から DURATION 秒のあいだ、打鍵と投稿をすべて記録する（会場PCは音だけ鳴らし、画面には何も映さない）。
-//       時間になるとスマホは「このスレッドは削除されました」になる。
-//       その REPLAY_DELAY 後に、会場PCが記録を最初から同じ時間どおりに再現する（音とスレッド）。
+// 流れ: 最初の1打目から打鍵と投稿をすべて記録する（会場PCは音だけ鳴らし、画面には何も映さない）。
+//       最初の投稿から DURATION 秒たつとスマホは「このスレッドは削除されました」になる。
+//       その REPLAY_DELAY 後に、会場PCが記録を最初の1打目から同じ時間どおりに再現する（音とスレッド）。
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 
 const PORT = process.env.PORT || 3000;
 const STAGE_KEY = process.env.STAGE_KEY || "stage"; // 会場PC用の合言葉（本番では必ず変える）
-const DURATION = (+process.env.DURATION || 120) * 1000; // 記録する長さ（既定2分）
+const DURATION = (+process.env.DURATION || 120) * 1000; // 最初の投稿から削除までの長さ（既定2分）
 const REPLAY_DELAY = 5000; // 削除から再現までの間（5秒）
 
 const app = express();
@@ -27,14 +27,18 @@ const MAX_MESSAGES = 500;
 // "open": 書き込める / "gone": 削除済み（会場PCでリセットするまで何もできない）
 let state = "open";
 let timer = null;
-let startedAt = 0; // 最初の1打目の時刻
+let startedAt = 0; // 最初の1打目の時刻（記録の始まり）
+let postAt = 0; // 最初の投稿の時刻（2分の計測の始まり）
 let events = []; // 記録 [{t, k:"char"|"delete"|"enter", id, os}] と [{t, msg}]
 let recording = null; // 削除時に確定した記録 {events, duration}
 let replayTimer = null;
 
-function begin(now) {
-  if (startedAt) return;
-  startedAt = now;
+function beginRecording(now) {
+  if (!startedAt) startedAt = now;
+}
+function beginTimer(now) {
+  if (postAt) return;
+  postAt = now;
   timer = setTimeout(goGone, DURATION);
   io.to("stage").emit("started", { elapsed: 0, duration: DURATION });
 }
@@ -43,10 +47,11 @@ function wipe() {
   postNo = 0;
   if (timer) { clearTimeout(timer); timer = null; }
   startedAt = 0;
+  postAt = 0;
   events = [];
 }
 function goGone() {
-  recording = { events, duration: DURATION };
+  recording = { events, duration: Date.now() - startedAt }; // 最初の1打目から削除の瞬間まで
   wipe();
   state = "gone";
   io.emit("gone");
@@ -65,7 +70,7 @@ io.on("connection", (socket) => {
 
   if (isStage) {
     socket.join("stage");
-    socket.emit("init", { state, hasRecording: !!recording, duration: DURATION, elapsed: startedAt ? Date.now() - startedAt : null });
+    socket.emit("init", { state, hasRecording: !!recording, duration: DURATION, elapsed: postAt ? Date.now() - postAt : null });
     socket.on("reset", reset);
     socket.on("replayAgain", () => { if (recording) socket.emit("replay", recording); });
     return;
@@ -89,7 +94,7 @@ io.on("connection", (socket) => {
     // 1人あたり毎秒30回までに制限
     if (now - user.keyWindow > 1000) { user.keyWindow = now; user.keyCount = 0; }
     if (++user.keyCount > 30) return;
-    begin(now);
+    beginRecording(now);
     events.push({ t: now - startedAt, k: type, id: user.id, os: user.os });
     io.to("stage").emit("k", { id: user.id, os: user.os, t: type }); // 生の2分も会場PCで鳴らす
   });
@@ -101,7 +106,8 @@ io.on("connection", (socket) => {
     user.lastMsg = now;
     text = String(text || "").trim().slice(0, 140);
     if (!text) return;
-    begin(now);
+    beginRecording(now);
+    beginTimer(now);
     const m = { id: now + "-" + user.id, no: ++postNo, uid: user.id, os: user.os, text, at: now };
     messages.push(m);
     if (messages.length > MAX_MESSAGES) messages.shift();
