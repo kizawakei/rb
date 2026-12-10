@@ -1,8 +1,9 @@
 // レスバトル・キーボード音楽 サーバー
 // 起動: npm start  →  スマホ: http://<host>:3000/   会場PC: http://<host>:3000/stage.html?key=<STAGE_KEY>
 //
-// 流れ: 最初の1打目から DURATION 秒のあいだ、打鍵と投稿をすべて記録する（会場PCは何も映さず、鳴らさない）。
-//       時間になるとスマホは「このスレッドは削除されました」になり、会場PCが記録を最初から同じ時間どおりに再生する。
+// 流れ: 最初の1打目から DURATION 秒のあいだ、打鍵と投稿をすべて記録する（会場PCは音だけ鳴らし、画面には何も映さない）。
+//       時間になるとスマホは「このスレッドは削除されました」になる。
+//       その REPLAY_DELAY 後に、会場PCが記録を最初から同じ時間どおりに再現する（音とスレッド）。
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -10,6 +11,7 @@ const { Server } = require("socket.io");
 const PORT = process.env.PORT || 3000;
 const STAGE_KEY = process.env.STAGE_KEY || "stage"; // 会場PC用の合言葉（本番では必ず変える）
 const DURATION = (+process.env.DURATION || 120) * 1000; // 記録する長さ（既定2分）
+const REPLAY_DELAY = 5000; // 削除から再現までの間（5秒）
 
 const app = express();
 app.use(express.static(__dirname + "/public"));
@@ -28,11 +30,13 @@ let timer = null;
 let startedAt = 0; // 最初の1打目の時刻
 let events = []; // 記録 [{t, k:"char"|"delete"|"enter", id, os}] と [{t, msg}]
 let recording = null; // 削除時に確定した記録 {events, duration}
+let replayTimer = null;
 
 function begin(now) {
   if (startedAt) return;
   startedAt = now;
   timer = setTimeout(goGone, DURATION);
+  io.to("stage").emit("started", { elapsed: 0, duration: DURATION });
 }
 function wipe() {
   messages.length = 0;
@@ -46,10 +50,11 @@ function goGone() {
   wipe();
   state = "gone";
   io.emit("gone");
-  io.to("stage").emit("replay", recording);
+  replayTimer = setTimeout(() => { replayTimer = null; io.to("stage").emit("replay", recording); }, REPLAY_DELAY);
 }
 function reset() {
   wipe();
+  if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
   recording = null;
   state = "open";
   io.emit("reset");
@@ -60,7 +65,7 @@ io.on("connection", (socket) => {
 
   if (isStage) {
     socket.join("stage");
-    socket.emit("init", { state, hasRecording: !!recording, duration: DURATION });
+    socket.emit("init", { state, hasRecording: !!recording, duration: DURATION, elapsed: startedAt ? Date.now() - startedAt : null });
     socket.on("reset", reset);
     socket.on("replayAgain", () => { if (recording) socket.emit("replay", recording); });
     return;
@@ -86,6 +91,7 @@ io.on("connection", (socket) => {
     if (++user.keyCount > 30) return;
     begin(now);
     events.push({ t: now - startedAt, k: type, id: user.id, os: user.os });
+    io.to("stage").emit("k", { id: user.id, os: user.os, t: type }); // 生の2分も会場PCで鳴らす
   });
 
   socket.on("msg", (text) => {
