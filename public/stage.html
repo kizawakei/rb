@@ -37,7 +37,7 @@
   // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / P: 記録をもう一度再現 / R: リセット（次の回へ）
   //
   // 書き込み中（最初の投稿から DURATION で削除）は、音だけ鳴らして画面には何も映さない。
-  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から、加速の幅をだんだん大きくしながら速くして約60秒に収める（早回しのように音も高くなる）。
+  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から、前半はゆっくり（30秒で約1.4倍）、後半で一気に加速して約60秒に収める（早回しのように音も高くなる）。
   // 再現が終わったら「このスレッドは削除されました」を映す。
   // QRコードと案内は、待機中と生の2分のあいだ映し、削除の瞬間に消す（リセットでまた映す）。
   const key = new URLSearchParams(location.search).get("key") || "";
@@ -96,10 +96,12 @@
   }
 
   // 1打ぶんの音を when（AudioContext の時刻）に鳴らす。sp は再生速度（早回しのとき >1：音が高く短くなる）
+  // 高さの上がり方は PITCH_MAX 倍で頭打ち（速さはそれ以上になっても、音の高さはここまで）
+  const PITCH_MAX = 4.2;
   function play(os, type, id, when, sp = 1) {
     const P = personOf(id);
     const p = ctx.createStereoPanner(); p.pan.value = P.pan; p.connect(master);
-    const detune = sp * P.pitch * (1 + (Math.random() - 0.5) * 0.08); // 速度＋人ごとの高さ＋毎回のわずかなゆらぎ
+    const detune = Math.min(sp, PITCH_MAX) * P.pitch * (1 + (Math.random() - 0.5) * 0.08); // 速度（上限あり）＋人ごとの高さ＋毎回のわずかなゆらぎ
     const s = samples[`${os}-${type}`];
     if (s) {
       const src = ctx.createBufferSource();
@@ -156,23 +158,35 @@
   // ---------- 再生 ----------
   let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, a(加速度), timer}
   const LOOKAHEAD = 0.25; // 秒：これだけ先までの音を予約する
-  // 再現は等速から始め、最初はゆっくり、だんだん加速の幅を大きくしながら速くし、全体を REPLAY_LEN 秒に収める
-  // （記録が2分なら最後は約4倍速）
+  // 再現は等速から始め、前半はゆっくり（折り返し地点で MID_SPEED 倍）、後半で一気に加速し、全体を REPLAY_LEN 秒に収める
+  // （記録が2分なら最後は約6倍速。音の高さは PITCH_MAX 倍で頭打ち）
   const REPLAY_LEN = 60;
-  // 速度 v(τ) = 1 + aτ²（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + aτ³/3
-  function replayTimeOf(x, a) { // 記録の x 秒目 → 再現の何秒目か（ニュートン法で解く）
-    if (!(a > 0)) return x;
+  const MID_SPEED = 1.4;
+  // 速度 v(τ) = 1 + a·τ^k（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + a·τ^(k+1)/(k+1)
+  // 条件：v(T/2) = MID_SPEED、x(T) = L（記録の長さ）を満たす a, k を求める
+  function accelFor(L, T) {
+    if (!(L > T)) return { a: 0, k: 1 };
+    const g = (k) => T * Math.pow(2, k) / (k + 1) - (L - T) / (MID_SPEED - 1); // k について単調増加
+    let lo = 1, hi = 10;
+    if (g(lo) > 0) hi = lo; else if (g(hi) < 0) lo = hi;
+    for (let i = 0; i < 60 && lo < hi; i++) { const mid = (lo + hi) / 2; if (g(mid) < 0) lo = mid; else hi = mid; }
+    const k = (lo + hi) / 2;
+    const a = (L - T) * (k + 1) / Math.pow(T, k + 1); // 合計の長さがちょうど T 秒になるように
+    return { a, k };
+  }
+  function replayTimeOf(x, A) { // 記録の x 秒目 → 再現の何秒目か（ニュートン法で解く）
+    if (!(A.a > 0)) return x;
     let t = x;
-    for (let i = 0; i < 30; i++) {
-      const f = t + a * t * t * t / 3 - x;
-      const df = 1 + a * t * t;
-      const nt = t - f / df;
+    for (let i = 0; i < 40; i++) {
+      const f = t + A.a * Math.pow(t, A.k + 1) / (A.k + 1) - x;
+      const df = 1 + A.a * Math.pow(t, A.k);
+      const nt = Math.max(0, t - f / df);
       if (Math.abs(nt - t) < 1e-6) { t = nt; break; }
-      t = Math.max(0, nt);
+      t = nt;
     }
     return t;
   }
-  const speedAt = (tau, a) => 1 + a * tau * tau;
+  const speedAt = (tau, A) => 1 + A.a * Math.pow(tau, A.k);
 
   // t0（AudioContextの時刻）から dur 秒の区間について、最後の SWELL_LAST 秒で音量を上げる予定を立てる
   function scheduleSwell(t0, dur) {
@@ -203,7 +217,7 @@
     const t0 = ctx.currentTime + 0.3;
     const L = rec.duration / 1000;            // 記録の長さ（秒）
     const T = Math.min(L, REPLAY_LEN);        // 再現の長さ（秒）
-    const a = L > T ? 3 * (L - T) / (T * T * T) : 0;
+    const a = accelFor(L, T);
     scheduleSwell(t0, T);
     replay = { events: rec.events, t0, i: 0, end: t0 + T, a };
     replay.timer = setInterval(tick, 50);
