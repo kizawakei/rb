@@ -1,12 +1,15 @@
 // レスバトル・キーボード音楽 サーバー
 // 起動: npm start  →  スマホ: http://<host>:3000/   会場PC: http://<host>:3000/stage.html?key=<STAGE_KEY>
+//
+// 流れ: 最初の1打目から DURATION 秒のあいだ、打鍵と投稿をすべて記録する（会場PCは何も映さず、鳴らさない）。
+//       時間になるとスマホは「このスレッドは削除されました」になり、会場PCが記録を最初から同じ時間どおりに再生する。
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 
 const PORT = process.env.PORT || 3000;
 const STAGE_KEY = process.env.STAGE_KEY || "stage"; // 会場PC用の合言葉（本番では必ず変える）
-const DURATION = (+process.env.DURATION || 180) * 1000; // 最初の投稿から削除までの時間（既定3分）
+const DURATION = (+process.env.DURATION || 120) * 1000; // 記録する長さ（既定2分）
 
 const app = express();
 app.use(express.static(__dirname + "/public"));
@@ -15,28 +18,39 @@ const io = new Server(server);
 
 let nextId = 1;
 let postNo = 0; // レス番号
-const messages = []; // 直近のメッセージ
+const messages = []; // スマホに見せている投稿
 const online = new Map(); // id -> {id,name,os}
-const MAX_MESSAGES = 200;
+const MAX_MESSAGES = 500;
 
 // "open": 書き込める / "gone": 削除済み（会場PCでリセットするまで何もできない）
 let state = "open";
 let timer = null;
-let startedAt = 0; // 最初の投稿の時刻
+let startedAt = 0; // 最初の1打目の時刻
+let events = []; // 記録 [{t, k:"char"|"delete"|"enter", id, os}] と [{t, msg}]
+let recording = null; // 削除時に確定した記録 {events, duration}
 
+function begin(now) {
+  if (startedAt) return;
+  startedAt = now;
+  timer = setTimeout(goGone, DURATION);
+}
 function wipe() {
   messages.length = 0;
   postNo = 0;
   if (timer) { clearTimeout(timer); timer = null; }
   startedAt = 0;
+  events = [];
 }
 function goGone() {
+  recording = { events, duration: DURATION };
   wipe();
   state = "gone";
   io.emit("gone");
+  io.to("stage").emit("replay", recording);
 }
 function reset() {
   wipe();
+  recording = null;
   state = "open";
   io.emit("reset");
 }
@@ -46,34 +60,20 @@ io.on("connection", (socket) => {
 
   if (isStage) {
     socket.join("stage");
-    socket.emit("init", { messages, state, users: [...online.values()], elapsed: startedAt ? Date.now() - startedAt : null, duration: DURATION });
+    socket.emit("init", { state, hasRecording: !!recording, duration: DURATION });
     socket.on("reset", reset);
-    socket.on("deleteMessage", (id) => {
-      const i = messages.findIndex((m) => m.id === id);
-      if (i >= 0) messages.splice(i, 1);
-      io.emit("deleted", id);
-    });
+    socket.on("replayAgain", () => { if (recording) socket.emit("replay", recording); });
     return;
   }
 
   // 参加者
-  const user = {
-    id: nextId++,
-    os: "other",
-    name: "",
-    lastKey: 0,
-    keyCount: 0,
-    keyWindow: Date.now(),
-    lastMsg: 0,
-  };
-  user.name = "名無し" + String(user.id).padStart(3, "0");
-  socket.emit("init", { messages, state, name: user.name, id: user.id });
+  const user = { id: nextId++, os: "other", keyCount: 0, keyWindow: Date.now(), lastMsg: 0 };
+  socket.emit("init", { messages, state, id: user.id });
 
   socket.on("hello", (info) => {
     const os = info && info.os;
     user.os = os === "ios" || os === "android" ? os : "other";
-    online.set(user.id, { id: user.id, name: user.name, os: user.os });
-    io.to("stage").emit("join", { id: user.id, name: user.name, os: user.os });
+    online.set(user.id, { id: user.id, os: user.os });
   });
 
   // 入力イベント: type = "char" | "delete" | "enter"
@@ -84,7 +84,8 @@ io.on("connection", (socket) => {
     // 1人あたり毎秒30回までに制限
     if (now - user.keyWindow > 1000) { user.keyWindow = now; user.keyCount = 0; }
     if (++user.keyCount > 30) return;
-    io.to("stage").emit("k", { id: user.id, os: user.os, t: type });
+    begin(now);
+    events.push({ t: now - startedAt, k: type, id: user.id, os: user.os });
   });
 
   socket.on("msg", (text) => {
@@ -94,20 +95,16 @@ io.on("connection", (socket) => {
     user.lastMsg = now;
     text = String(text || "").trim().slice(0, 140);
     if (!text) return;
-    const m = { id: now + "-" + user.id, no: ++postNo, uid: user.id, name: "名無し", os: user.os, text, at: now };
+    begin(now);
+    const m = { id: now + "-" + user.id, no: ++postNo, uid: user.id, os: user.os, text, at: now };
     messages.push(m);
     if (messages.length > MAX_MESSAGES) messages.shift();
+    events.push({ t: now - startedAt, msg: m });
     io.emit("msg", m);
-    if (!timer) { // 最初の投稿から計測
-      timer = setTimeout(goGone, DURATION);
-      startedAt = now;
-      io.to("stage").emit("started", { elapsed: 0, duration: DURATION });
-    }
   });
 
   socket.on("disconnect", () => {
     online.delete(user.id);
-    io.to("stage").emit("leave", { id: user.id });
   });
 });
 
