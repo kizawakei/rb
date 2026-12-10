@@ -80,12 +80,12 @@
     }
   }
 
-  // 人ごとの個性：高さ ±12%、余韻の長さ ±20%、鋭さ ±25%、音量 0.8〜1、左右の位置
+  // 人ごとの個性：高さ ±25%、余韻の長さ ±20%、鋭さ ±25%、音量 0.8〜1、左右の位置
   function personOf(id) {
     if (!people.has(id)) {
       const r = () => Math.random() * 2 - 1;
       people.set(id, {
-        pitch: 1 + r() * 0.12,
+        pitch: 1 + r() * 0.25,
         len: 1 + r() * 0.2,
         sharp: 1 + r() * 0.25,
         vol: 0.8 + Math.random() * 0.2,
