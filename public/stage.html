@@ -37,7 +37,7 @@
   // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / P: 記録をもう一度再現 / R: リセット（次の回へ）
   //
   // 書き込み中（最初の投稿から DURATION で削除）は、音だけ鳴らして画面には何も映さない。
-  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から徐々に加速して約45秒に収める（早回しのように音も高くなる）。
+  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から、加速の幅をだんだん大きくしながら速くして約60秒に収める（早回しのように音も高くなる）。
   // 再現が終わったら「このスレッドは削除されました」を映す。
   // QRコードと案内は、待機中と生の2分のあいだ映し、削除の瞬間に消す（リセットでまた映す）。
   const key = new URLSearchParams(location.search).get("key") || "";
@@ -156,11 +156,23 @@
   // ---------- 再生 ----------
   let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, a(加速度), timer}
   const LOOKAHEAD = 0.25; // 秒：これだけ先までの音を予約する
-  // 再現は等速から始めてだんだん速くし、全体を REPLAY_LEN 秒に収める（記録が2分なら最後は約4.5倍速）
-  const REPLAY_LEN = 45;
-  // 速度 v(τ) = 1 + aτ（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + aτ²/2
-  const replayTimeOf = (x, a) => a > 0 ? (Math.sqrt(1 + 2 * a * x) - 1) / a : x; // 記録の x 秒目 → 再現の何秒目か
-  const speedAt = (tau, a) => 1 + a * tau;
+  // 再現は等速から始め、最初はゆっくり、だんだん加速の幅を大きくしながら速くし、全体を REPLAY_LEN 秒に収める
+  // （記録が2分なら最後は約4倍速）
+  const REPLAY_LEN = 60;
+  // 速度 v(τ) = 1 + aτ²（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + aτ³/3
+  function replayTimeOf(x, a) { // 記録の x 秒目 → 再現の何秒目か（ニュートン法で解く）
+    if (!(a > 0)) return x;
+    let t = x;
+    for (let i = 0; i < 30; i++) {
+      const f = t + a * t * t * t / 3 - x;
+      const df = 1 + a * t * t;
+      const nt = t - f / df;
+      if (Math.abs(nt - t) < 1e-6) { t = nt; break; }
+      t = Math.max(0, nt);
+    }
+    return t;
+  }
+  const speedAt = (tau, a) => 1 + a * tau * tau;
 
   // t0（AudioContextの時刻）から dur 秒の区間について、最後の SWELL_LAST 秒で音量を上げる予定を立てる
   function scheduleSwell(t0, dur) {
@@ -191,7 +203,7 @@
     const t0 = ctx.currentTime + 0.3;
     const L = rec.duration / 1000;            // 記録の長さ（秒）
     const T = Math.min(L, REPLAY_LEN);        // 再現の長さ（秒）
-    const a = L > T ? 2 * (L - T) / (T * T) : 0;
+    const a = L > T ? 3 * (L - T) / (T * T * T) : 0;
     scheduleSwell(t0, T);
     replay = { events: rec.events, t0, i: 0, end: t0 + T, a };
     replay.timer = setInterval(tick, 50);
