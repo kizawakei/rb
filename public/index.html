@@ -17,6 +17,8 @@
   body.gone #chat { display:none; }
   #input { flex:1; font-size:16px; padding:10px; border:1px solid #3a3a3a; border-radius:6px; background:#1a1a1a; color:#fff; caret-color:#fff; outline:none; }
   #input:focus { border-color:#555; }
+  #send { margin-left:8px; padding:0 16px; font-size:15px; border:1px solid #3a3a3a; border-radius:6px; background:#2a2a2a; color:#ddd; }
+  #send:active { background:#3a3a3a; }
 </style>
 </head>
 <body>
@@ -25,6 +27,7 @@
   <div id="log"></div>
   <form id="form" autocomplete="off">
     <input id="input" maxlength="140" enterkeyhint="send">
+    <button id="send" type="submit">送信</button>
   </form>
 </div>
 
@@ -98,6 +101,10 @@
   input.addEventListener("keydown", (e) => {
     if (e.key === "Backspace" && input.value.length === 0) socket.emit("k", "delete");
   });
+
+  // 送信ボタンを押してもキーボードが閉じないように、入力欄からフォーカスを外さない
+  document.getElementById("send").addEventListener("mousedown", (e) => e.preventDefault());
+  document.getElementById("send").addEventListener("touchstart", (e) => { e.preventDefault(); document.getElementById("form").requestSubmit(); }, { passive: false });
 
   document.getElementById("form").addEventListener("submit", (e) => {
     e.preventDefault();
