@@ -22,30 +22,35 @@
 
 <script src="/socket.io/socket.io.js"></script>
 <script>
-  // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / 投稿をクリック: 削除 / R: リセット（次の回へ）
+  // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / P: 記録をもう一度再現 / R: リセット（次の回へ）
+  //
+  // 書き込み中（最初の1打目から DURATION）は、音だけ鳴らして画面には何も映さない。
+  // 削除の5秒後に、記録した打鍵音と投稿を、記録したときと同じ時間どおりに再現する。
+  // 再現が終わったら「このスレッドは削除されました」を映す。
   const key = new URLSearchParams(location.search).get("key") || "";
   let ctx, master, swell, noiseBuf, socket;
-  // 計測時間（既定3分、DURATIONで変更）をかけて音量をゆっくり上げる（最初は SWELL_FROM 倍 → 最後に 1 倍。0.4 → 1 で約 +8dB）
+  // 音量：最後の SWELL_LAST 秒だけで SWELL_FROM 倍 → 1 倍に上げる（0.4 → 1 で約 +8dB）。生の2分と再現の両方で使う。
   const SWELL_FROM = 0.4;
+  const SWELL_LAST = 30;
   const samples = {};
-  const pans = new Map();
+  const people = new Map(); // id -> その人だけの音の個性
 
   // 合成音のパラメータ（f: 中心周波数, q: 鋭さ, d: 長さ秒, g: 音量, tone: 純音の周波数）
   const VOICES = {
     ios: {
       char:   { f:3800, q:2.5, d:0.022, g:0.9, tone:2100 },
       delete: { f:2500, q:2.0, d:0.032, g:0.9, tone:1300 },
-      enter:  { f:1600, q:1.6, d:0.045, g:1.0, tone:900 },
+      enter:  { f:1400, q:1.4, d:0.050, g:0.9, tone:700 },
     },
     android: {
       char:   { f:1500, q:1.2, d:0.030, g:0.9, tone:520 },
       delete: { f:1100, q:1.2, d:0.036, g:0.9, tone:420 },
-      enter:  { f:800,  q:1.0, d:0.050, g:1.0, tone:330 },
+      enter:  { f:800,  q:1.0, d:0.055, g:0.9, tone:330 },
     },
     other: {
       char:   { f:2400, q:1.8, d:0.026, g:0.85, tone:1000 },
       delete: { f:1700, q:1.6, d:0.034, g:0.85, tone:700 },
-      enter:  { f:1100, q:1.3, d:0.048, g:0.95, tone:500 },
+      enter:  { f:1100, q:1.3, d:0.052, g:0.85, tone:500 },
     },
   };
 
@@ -62,50 +67,150 @@
     }
   }
 
-  function panOf(id) {
-    if (!pans.has(id)) pans.set(id, (Math.random() * 2 - 1) * 0.8);
-    return pans.get(id);
+  // 人ごとの個性：高さ ±12%、余韻の長さ ±20%、鋭さ ±25%、音量 0.8〜1、左右の位置
+  function personOf(id) {
+    if (!people.has(id)) {
+      const r = () => Math.random() * 2 - 1;
+      people.set(id, {
+        pitch: 1 + r() * 0.12,
+        len: 1 + r() * 0.2,
+        sharp: 1 + r() * 0.25,
+        vol: 0.8 + Math.random() * 0.2,
+        pan: r() * 0.8,
+      });
+    }
+    return people.get(id);
   }
 
-  function play(os, type, pan) {
-    const now = ctx.currentTime;
-    const p = ctx.createStereoPanner(); p.pan.value = pan; p.connect(master);
-    const detune = 1 + (Math.random() - 0.5) * 0.16;
+  // 1打ぶんの音を when（AudioContext の時刻）に鳴らす
+  function play(os, type, id, when) {
+    const P = personOf(id);
+    const p = ctx.createStereoPanner(); p.pan.value = P.pan; p.connect(master);
+    const detune = P.pitch * (1 + (Math.random() - 0.5) * 0.08); // 人ごとの高さ＋毎回のわずかなゆらぎ
     const s = samples[`${os}-${type}`];
     if (s) {
       const src = ctx.createBufferSource();
       src.buffer = s; src.playbackRate.value = detune;
-      src.connect(p); src.start(now);
+      const sg = ctx.createGain(); sg.gain.value = P.vol;
+      src.connect(sg).connect(p); src.start(when);
       return;
     }
     const v = VOICES[os][type];
+    const d = v.d * P.len;
+    const g0 = v.g * P.vol;
+    // 打鍵の「カチ」
     const n = ctx.createBufferSource(); n.buffer = noiseBuf;
-    const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = v.f * detune; bp.Q.value = v.q;
+    const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = v.f * detune; bp.Q.value = v.q * P.sharp;
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0, now);
-    g.gain.linearRampToValueAtTime(v.g, now + 0.001);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + v.d);
+    g.gain.setValueAtTime(0, when);
+    g.gain.linearRampToValueAtTime(g0, when + 0.001);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + d);
     n.connect(bp).connect(g).connect(p);
-    n.start(now, Math.random() * 0.5); n.stop(now + v.d + 0.01);
+    n.start(when, Math.random() * 0.5); n.stop(when + d + 0.01);
+    // 胴鳴り
     const o = ctx.createOscillator(); o.frequency.value = v.tone * detune;
     const og = ctx.createGain();
-    og.gain.setValueAtTime(v.g * 0.35, now);
-    og.gain.exponentialRampToValueAtTime(0.0001, now + v.d * 0.8);
+    og.gain.setValueAtTime(g0 * 0.35, when);
+    og.gain.exponentialRampToValueAtTime(0.0001, when + d * 0.8);
     o.connect(og).connect(p);
-    o.start(now); o.stop(now + v.d);
+    o.start(when); o.stop(when + d);
+
+    if (type === "enter") {
+      // 送信らしさ：低い「トン」と、ごく短い「シュッ」を添える（控えめ）
+      const th = ctx.createOscillator(); th.type = "sine";
+      th.frequency.setValueAtTime(190 * detune, when);
+      th.frequency.exponentialRampToValueAtTime(110 * detune, when + 0.07);
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(g0 * 0.45, when);
+      tg.gain.exponentialRampToValueAtTime(0.0001, when + 0.09);
+      th.connect(tg).connect(p);
+      th.start(when); th.stop(when + 0.1);
+
+      const w = ctx.createBufferSource(); w.buffer = noiseBuf;
+      const wf = ctx.createBiquadFilter(); wf.type = "bandpass"; wf.Q.value = 1.2;
+      wf.frequency.setValueAtTime(900 * detune, when + 0.015);
+      wf.frequency.exponentialRampToValueAtTime(3200 * detune, when + 0.13);
+      const wg = ctx.createGain();
+      wg.gain.setValueAtTime(0, when + 0.015);
+      wg.gain.linearRampToValueAtTime(g0 * 0.18, when + 0.05);
+      wg.gain.exponentialRampToValueAtTime(0.0001, when + 0.14);
+      w.connect(wf).connect(wg).connect(p);
+      w.start(when + 0.015, Math.random() * 0.5); w.stop(when + 0.15);
+    }
   }
 
-  // 経過時間 elapsed(ms) から終わり(duration)まで、音量を直線的に上げる
-  function startSwell(elapsed, duration) {
+  // ---------- 再生 ----------
+  let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, timer}
+  const LOOKAHEAD = 0.25; // 秒：これだけ先までの音を予約する
+
+  // t0（AudioContextの時刻）から dur 秒の区間について、最後の SWELL_LAST 秒で音量を上げる予定を立てる
+  function scheduleSwell(t0, dur) {
     const now = ctx.currentTime;
-    const p = Math.min(1, elapsed / duration);
+    const rise = Math.max(t0, t0 + dur - SWELL_LAST);
+    const end = t0 + dur;
+    const at = (t) => t <= rise ? SWELL_FROM : t >= end ? 1 : SWELL_FROM + (1 - SWELL_FROM) * (t - rise) / (end - rise);
     swell.gain.cancelScheduledValues(now);
-    swell.gain.setValueAtTime(SWELL_FROM + (1 - SWELL_FROM) * p, now);
-    swell.gain.linearRampToValueAtTime(1, now + Math.max(0, (duration - elapsed) / 1000));
+    swell.gain.setValueAtTime(at(now), now);
+    if (now < rise) swell.gain.setValueAtTime(SWELL_FROM, rise);
+    if (now < end) swell.gain.linearRampToValueAtTime(1, end);
   }
   function resetSwell() {
     swell.gain.cancelScheduledValues(ctx.currentTime);
     swell.gain.setValueAtTime(SWELL_FROM, ctx.currentTime);
+  }
+
+  function stopReplay() {
+    if (replay) clearInterval(replay.timer);
+    replay = null;
+    resetSwell();
+  }
+
+  function startReplay(rec) {
+    stopReplay();
+    clearLog();
+    document.body.classList.remove("gone");
+    const t0 = ctx.currentTime + 0.3;
+    const dur = rec.duration / 1000;
+    scheduleSwell(t0, dur);
+    replay = { events: rec.events, t0, i: 0, end: t0 + dur };
+    replay.timer = setInterval(tick, 50);
+    tick();
+  }
+
+  function tick() {
+    if (!replay) return;
+    const now = ctx.currentTime;
+    const ev = replay.events;
+    while (replay.i < ev.length) {
+      const e = ev[replay.i];
+      const when = replay.t0 + e.t / 1000;
+      if (when > now + LOOKAHEAD) break;
+      if (e.k) play(e.os, e.k, e.id, Math.max(when, now));
+      else if (e.msg) {
+        const m = e.msg;
+        setTimeout(() => { if (replay) addMsg(m); }, Math.max(0, (when - now) * 1000));
+      }
+      replay.i++;
+    }
+    if (replay.i >= ev.length && now > replay.end) { // 再現終了：「削除されました」を映す
+      clearInterval(replay.timer);
+      replay = null;
+      resetSwell();
+      clearLog();
+      document.body.classList.add("gone");
+    }
+  }
+
+  // ---------- 画面 ----------
+  function clearLog() { document.getElementById("log").innerHTML = ""; }
+  function addMsg(m) {
+    const log = document.getElementById("log");
+    const d = document.createElement("div"); d.className = "m";
+    const n = document.createElement("span"); n.className = "n"; n.textContent = "名無し" + m.no;
+    const t = document.createElement("span"); t.textContent = m.text;
+    d.append(n, t);
+    log.appendChild(d);
+    while (log.children.length > 40) log.firstChild.remove();
   }
 
   async function start() {
@@ -123,35 +228,22 @@
 
     socket = io({ auth: { key } });
     socket.on("init", (d) => {
-      if (d.name) { document.getElementById("log").textContent = "key が違います"; socket.disconnect(); return; }
-      document.getElementById("log").innerHTML = "";
-      document.body.classList.toggle("gone", d.state === "gone");
-      d.messages.forEach(addMsg);
-      if (d.elapsed !== null && d.elapsed !== undefined) startSwell(d.elapsed, d.duration); else resetSwell();
+      if (d.state === undefined || d.id !== undefined) { document.getElementById("log").textContent = "key が違います"; socket.disconnect(); return; }
+      if (d.state === "open" && d.elapsed !== null && d.elapsed !== undefined) scheduleSwell(ctx.currentTime - d.elapsed / 1000, d.duration / 1000);
     });
-    socket.on("k", (e) => play(e.os, e.t, panOf(e.id)));
-    socket.on("msg", addMsg);
-    socket.on("started", (e) => startSwell(e.elapsed, e.duration));
-    socket.on("gone", () => { resetSwell(); document.getElementById("log").innerHTML = ""; document.body.classList.add("gone"); });
-    socket.on("reset", () => { resetSwell(); document.getElementById("log").innerHTML = ""; document.body.classList.remove("gone"); });
-    socket.on("deleted", (id) => { const el = document.getElementById("m-" + id); if (el) el.remove(); });
-  }
-
-  function addMsg(m) {
-    const log = document.getElementById("log");
-    const d = document.createElement("div"); d.className = "m"; d.id = "m-" + m.id;
-    const n = document.createElement("span"); n.className = "n"; n.textContent = "名無し" + m.no;
-    const t = document.createElement("span"); t.textContent = m.text;
-    d.append(n, t);
-    d.onclick = (e) => { e.stopPropagation(); if (confirm("削除: " + m.text)) socket.emit("deleteMessage", m.id); };
-    log.appendChild(d);
-    while (log.children.length > 40) log.firstChild.remove();
+    // 生の2分：音だけ鳴らす（画面には何も映さない）
+    socket.on("started", (e) => scheduleSwell(ctx.currentTime - e.elapsed / 1000, e.duration / 1000));
+    socket.on("k", (e) => { if (!replay) play(e.os, e.t, e.id, ctx.currentTime); });
+    socket.on("gone", () => { if (!replay) resetSwell(); }); // 削除：真っ黒・無音のまま5秒待つ
+    socket.on("replay", startReplay);
+    socket.on("reset", () => { stopReplay(); clearLog(); people.clear(); document.body.classList.remove("gone"); });
   }
 
   document.addEventListener("click", () => { if (!ctx) start(); });
   document.addEventListener("keydown", (e) => {
     if (!ctx) return;
     if ((e.key === "r" || e.key === "R") && confirm("リセットして最初の状態に戻しますか？")) socket.emit("reset");
+    if (e.key === "p" || e.key === "P") socket.emit("replayAgain");
     if (e.key === "ArrowUp") master.gain.value = Math.min(2, master.gain.value + 0.1);
     if (e.key === "ArrowDown") master.gain.value = Math.max(0, master.gain.value - 0.1);
     if (e.key === "f" || e.key === "F") document.documentElement.requestFullscreen().catch(() => {});
