@@ -37,7 +37,7 @@
   // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / P: 記録をもう一度再現 / R: リセット（次の回へ）
   //
   // 書き込み中（最初の投稿から DURATION で削除）は、音だけ鳴らして画面には何も映さない。
-  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を、記録したときと同じ時間どおりに再現する。
+  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から徐々に加速して約1分に収める（早回しのように音も高くなる）。
   // 再現が終わったら「このスレッドは削除されました」を映す。
   // QRコードと案内は、待機中と生の2分のあいだ映し、削除の瞬間に消す（リセットでまた映す）。
   const key = new URLSearchParams(location.search).get("key") || "";
@@ -80,12 +80,12 @@
     }
   }
 
-  // 人ごとの個性：高さ ±25%、余韻の長さ ±20%、鋭さ ±25%、音量 0.8〜1、左右の位置
+  // 人ごとの個性：高さ ±12%、余韻の長さ ±20%、鋭さ ±25%、音量 0.8〜1、左右の位置
   function personOf(id) {
     if (!people.has(id)) {
       const r = () => Math.random() * 2 - 1;
       people.set(id, {
-        pitch: 1 + r() * 0.25,
+        pitch: 1 + r() * 0.12,
         len: 1 + r() * 0.2,
         sharp: 1 + r() * 0.25,
         vol: 0.8 + Math.random() * 0.2,
@@ -95,11 +95,11 @@
     return people.get(id);
   }
 
-  // 1打ぶんの音を when（AudioContext の時刻）に鳴らす
-  function play(os, type, id, when) {
+  // 1打ぶんの音を when（AudioContext の時刻）に鳴らす。sp は再生速度（早回しのとき >1：音が高く短くなる）
+  function play(os, type, id, when, sp = 1) {
     const P = personOf(id);
     const p = ctx.createStereoPanner(); p.pan.value = P.pan; p.connect(master);
-    const detune = P.pitch * (1 + (Math.random() - 0.5) * 0.08); // 人ごとの高さ＋毎回のわずかなゆらぎ
+    const detune = sp * P.pitch * (1 + (Math.random() - 0.5) * 0.08); // 速度＋人ごとの高さ＋毎回のわずかなゆらぎ
     const s = samples[`${os}-${type}`];
     if (s) {
       const src = ctx.createBufferSource();
@@ -109,7 +109,7 @@
       return;
     }
     const v = VOICES[os][type];
-    const d = v.d * P.len;
+    const d = v.d * P.len / sp;
     const g0 = v.g * P.vol;
     // 打鍵の「カチ」
     const n = ctx.createBufferSource(); n.buffer = noiseBuf;
@@ -132,29 +132,35 @@
       // 送信らしさ：低い「トン」と、ごく短い「シュッ」を添える（控えめ）
       const th = ctx.createOscillator(); th.type = "sine";
       th.frequency.setValueAtTime(190 * detune, when);
-      th.frequency.exponentialRampToValueAtTime(110 * detune, when + 0.07);
+      th.frequency.exponentialRampToValueAtTime(110 * detune, when + 0.07 / sp);
       const tg = ctx.createGain();
       tg.gain.setValueAtTime(g0 * 0.45, when);
-      tg.gain.exponentialRampToValueAtTime(0.0001, when + 0.09);
+      tg.gain.exponentialRampToValueAtTime(0.0001, when + 0.09 / sp);
       th.connect(tg).connect(p);
-      th.start(when); th.stop(when + 0.1);
+      th.start(when); th.stop(when + 0.1 / sp);
 
       const w = ctx.createBufferSource(); w.buffer = noiseBuf;
       const wf = ctx.createBiquadFilter(); wf.type = "bandpass"; wf.Q.value = 1.2;
-      wf.frequency.setValueAtTime(900 * detune, when + 0.015);
-      wf.frequency.exponentialRampToValueAtTime(3200 * detune, when + 0.13);
+      const k = 1 / sp;
+      wf.frequency.setValueAtTime(900 * detune, when + 0.015 * k);
+      wf.frequency.exponentialRampToValueAtTime(3200 * detune, when + 0.13 * k);
       const wg = ctx.createGain();
-      wg.gain.setValueAtTime(0, when + 0.015);
-      wg.gain.linearRampToValueAtTime(g0 * 0.18, when + 0.05);
-      wg.gain.exponentialRampToValueAtTime(0.0001, when + 0.14);
+      wg.gain.setValueAtTime(0, when + 0.015 * k);
+      wg.gain.linearRampToValueAtTime(g0 * 0.18, when + 0.05 * k);
+      wg.gain.exponentialRampToValueAtTime(0.0001, when + 0.14 * k);
       w.connect(wf).connect(wg).connect(p);
-      w.start(when + 0.015, Math.random() * 0.5); w.stop(when + 0.15);
+      w.start(when + 0.015 * k, Math.random() * 0.5); w.stop(when + 0.15 * k);
     }
   }
 
   // ---------- 再生 ----------
-  let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, timer}
+  let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, a(加速度), timer}
   const LOOKAHEAD = 0.25; // 秒：これだけ先までの音を予約する
+  // 再現は等速から始めてだんだん速くし、全体を REPLAY_LEN 秒に収める（記録が2分なら最後は約3倍速）
+  const REPLAY_LEN = 60;
+  // 速度 v(τ) = 1 + aτ（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + aτ²/2
+  const replayTimeOf = (x, a) => a > 0 ? (Math.sqrt(1 + 2 * a * x) - 1) / a : x; // 記録の x 秒目 → 再現の何秒目か
+  const speedAt = (tau, a) => 1 + a * tau;
 
   // t0（AudioContextの時刻）から dur 秒の区間について、最後の SWELL_LAST 秒で音量を上げる予定を立てる
   function scheduleSwell(t0, dur) {
@@ -183,9 +189,11 @@
     clearLog();
     document.body.classList.remove("gone", "qr");
     const t0 = ctx.currentTime + 0.3;
-    const dur = rec.duration / 1000;
-    scheduleSwell(t0, dur);
-    replay = { events: rec.events, t0, i: 0, end: t0 + dur };
+    const L = rec.duration / 1000;            // 記録の長さ（秒）
+    const T = Math.min(L, REPLAY_LEN);        // 再現の長さ（秒）
+    const a = L > T ? 2 * (L - T) / (T * T) : 0;
+    scheduleSwell(t0, T);
+    replay = { events: rec.events, t0, i: 0, end: t0 + T, a };
     replay.timer = setInterval(tick, 50);
     tick();
   }
@@ -196,9 +204,10 @@
     const ev = replay.events;
     while (replay.i < ev.length) {
       const e = ev[replay.i];
-      const when = replay.t0 + e.t / 1000;
+      const tau = replayTimeOf(e.t / 1000, replay.a);
+      const when = replay.t0 + tau;
       if (when > now + LOOKAHEAD) break;
-      if (e.k) play(e.os, e.k, e.id, Math.max(when, now));
+      if (e.k) play(e.os, e.k, e.id, Math.max(when, now), speedAt(tau, replay.a));
       else if (e.msg) {
         const m = e.msg;
         setTimeout(() => { if (replay) addMsg(m); }, Math.max(0, (when - now) * 1000));
