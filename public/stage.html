@@ -37,14 +37,14 @@
   // 操作: 最初にクリックで開始 / ↑↓: 音量 / F: 全画面 / P: 記録をもう一度再現 / R: リセット（次の回へ）
   //
   // 書き込み中（最初の投稿から DURATION で削除）は、音だけ鳴らして画面には何も映さない。
-  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から、前半はゆっくり（30秒で約1.4倍）、後半で一気に加速して約60秒に収める（早回しのように音も高くなる）。
+  // 削除の5秒後に、最初の1打目から削除までの打鍵音と投稿を再現する。等速から加速し（45秒で約2.2倍）、約90秒に収める（早回しのように音も高くなる）。
   // 再現が終わったら「このスレッドは削除されました」を映す。
   // QRコードと案内は、待機中と生の2分のあいだ映し、削除の瞬間に消す（リセットでまた映す）。
   const key = new URLSearchParams(location.search).get("key") || "";
   let ctx, master, swell, noiseBuf, socket;
-  // 音量：最後の SWELL_LAST 秒だけで SWELL_FROM 倍 → 1 倍に上げる（0.4 → 1 で約 +8dB）。生の2分と再現の両方で使う。
+  // 音量：最後の SWELL_LAST 秒だけで SWELL_FROM 倍 → 1 倍に上げる（0.4 → 1 で約 +8dB）。生と再現の両方で使う。
   const SWELL_FROM = 0.4;
-  const SWELL_LAST = 30;
+  const SWELL_LAST = 25;
   const samples = {};
   const people = new Map(); // id -> その人だけの音の個性
 
@@ -158,10 +158,10 @@
   // ---------- 再生 ----------
   let replay = null; // {events, t0(AudioContextの開始時刻), i(次に予約する番号), end, a(加速度), timer}
   const LOOKAHEAD = 0.25; // 秒：これだけ先までの音を予約する
-  // 再現は等速から始め、前半はゆっくり（折り返し地点で MID_SPEED 倍）、後半で一気に加速し、全体を REPLAY_LEN 秒に収める
-  // （記録が2分なら最後は約6倍速。音の高さは PITCH_MAX 倍で頭打ち）
-  const REPLAY_LEN = 60;
-  const MID_SPEED = 1.4;
+  // 再現は等速から始め、折り返し地点（REPLAY_LEN の半分）で MID_SPEED 倍、そこからさらに加速し、全体を REPLAY_LEN 秒に収める
+  // （記録が3分半なら最後は約4.3倍速。音の高さは PITCH_MAX 倍で頭打ち）
+  const REPLAY_LEN = 90;
+  const MID_SPEED = 2.2;
   // 速度 v(τ) = 1 + a·τ^k（τ は再現が始まってからの秒）。記録上の時刻 x(τ) = τ + a·τ^(k+1)/(k+1)
   // 条件：v(T/2) = MID_SPEED、x(T) = L（記録の長さ）を満たす a, k を求める
   function accelFor(L, T) {
